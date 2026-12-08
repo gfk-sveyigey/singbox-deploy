@@ -1100,9 +1100,23 @@ echo "   配置: $CONFIG_PATH"
 echo "   服务: $SERVICE_PATH"
 echo ""
 info "📜 客户端链接:"
-generate_uris | while IFS= read -r line; do
-    echo "   $line"
-done
+# 安装时也落盘：每行一个 URI，不把标题或凭据写到其他临时文件。
+if (
+    umask 077
+    uri_file=/etc/sing-box/uris.txt
+    uri_tmp=$(mktemp "${uri_file}.XXXXXX") || exit 1
+    trap '[[ ! -f "$uri_tmp" ]] || unlink "$uri_tmp"' EXIT
+    generate_uris | awk '
+        /^(ss|hy2|tuic|vless|anytls):\/\// {print; count++}
+        END {if (!count) exit 1}
+    ' > "$uri_tmp" || exit 1
+    mv -f -- "$uri_tmp" "$uri_file" || exit 1
+    cat "$uri_file"
+); then
+    info "节点链接已保存到: /etc/sing-box/uris.txt"
+else
+    warn "生成节点链接文件失败"
+fi
 generate_mihomo_config "" "$PUB_IP" || warn "生成 Mihomo 配置失败"
 generate_singbox_config "" "$PUB_IP" || warn "生成 sing-box 客户端配置失败"
 echo ""
@@ -1273,46 +1287,36 @@ generate_uris() {
     node_suffix=$(cat /root/node_names.txt 2>/dev/null || echo "")
     
     local URI_FILE="${1:-/etc/sing-box/uris.txt}"
-    > "$URI_FILE"
+    (umask 077; : >> "$URI_FILE") && chmod 600 "$URI_FILE" && : > "$URI_FILE" || return 1
     
     if [ "${ENABLE_SS:-false}" = "true" ]; then
         ss_userinfo="${SS_METHOD}:${SS_PSK}"
         ss_encoded=$(url_encode "$ss_userinfo")
         ss_b64=$(printf "%s" "$ss_userinfo" | base64 -w0 2>/dev/null || printf "%s" "$ss_userinfo" | base64 | tr -d '\n')
         
-        echo "=== Shadowsocks (SS) ===" >> "$URI_FILE"
         echo "ss://${ss_encoded}@${PUBLIC_IP}:${SS_PORT}#ss${node_suffix}" >> "$URI_FILE"
         echo "ss://${ss_b64}@${PUBLIC_IP}:${SS_PORT}#ss${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
     fi
     
     if [ "${ENABLE_HY2:-false}" = "true" ]; then
         hy2_encoded=$(url_encode "$HY2_PSK")
-        echo "=== Hysteria2 (HY2) ===" >> "$URI_FILE"
         echo "hy2://${hy2_encoded}@${PUBLIC_IP}:${HY2_PORT}/?sni=www.bing.com&alpn=h3&insecure=1#hy2${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
     fi
     
     if [ "${ENABLE_TUIC:-false}" = "true" ]; then
         tuic_encoded=$(url_encode "$TUIC_PSK")
-        echo "=== TUIC ===" >> "$URI_FILE"
         echo "tuic://${TUIC_UUID}:${tuic_encoded}@${PUBLIC_IP}:${TUIC_PORT}/?congestion_control=bbr&alpn=h3&sni=www.bing.com&insecure=1#tuic${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
     fi
     
     if [ "${ENABLE_REALITY:-false}" = "true" ]; then
         REALITY_SNI="${REALITY_SNI:-addons.mozilla.org}"
-        echo "=== VLESS Reality ===" >> "$URI_FILE"
         echo "vless://${REALITY_UUID}@${PUBLIC_IP}:${REALITY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}#reality${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
     fi
     
     if [ "${ENABLE_ANYTLS:-false}" = "true" ]; then
         anytls_user_encoded=$(url_encode "$ANYTLS_USER")
         anytls_pass_encoded=$(url_encode "$ANYTLS_PSK")
-        echo "=== AnyTLS Reality ===" >> "$URI_FILE"
         echo "anytls://${anytls_pass_encoded}@${PUBLIC_IP}:${ANYTLS_PORT}/?security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}#anytls${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
     fi
 
     [ "$#" -ne 0 ] || info "URI 已保存到: $URI_FILE"
