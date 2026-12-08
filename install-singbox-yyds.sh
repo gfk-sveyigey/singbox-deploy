@@ -253,9 +253,25 @@ select_ss_method
 # -----------------------
 # 在获取公网 IP 之前，询问连接ip和sni配置
 echo ""
+while true; do
+    read -r -p "节点连接地址族：1) 自动（默认）  2) IPv4  3) IPv6: " choice || exit 1
+    case "$choice" in
+        ""|1) IP_FAMILY=auto; break ;;
+        2) IP_FAMILY=4; break ;;
+        3) IP_FAMILY=6; break ;;
+        *) warn "请输入 1、2 或 3" ;;
+    esac
+done
 echo "请输入节点连接 IP 或 DDNS域名(留空默认出口IP):"
 read -r CUSTOM_IP
 CUSTOM_IP="$(echo "$CUSTOM_IP" | tr -d '[:space:]')"
+CUSTOM_IP=${CUSTOM_IP#\[}
+CUSTOM_IP=${CUSTOM_IP%\]}
+if [[ ( "$IP_FAMILY" == 4 && "$CUSTOM_IP" == *:* ) ||
+      ( "$IP_FAMILY" == 6 && "$CUSTOM_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ) ]]; then
+    err "连接 IP 与所选地址族不一致"
+    exit 1
+fi
 
 # 如果用户选择了 Reality 协议，询问 server_name(SNI)
 REALITY_SNI=""
@@ -273,7 +289,7 @@ fi
 mkdir -p /etc/sing-box
 # preserve existing cache if any (append/overwrite relevant keys)
 # 最简单直接：在后面 create_config 也会写入 .config_cache，先写初始值以便中间步骤可读取
-echo "CUSTOM_IP=$CUSTOM_IP" > /etc/sing-box/.config_cache.tmp || true
+printf 'CUSTOM_IP=%q\nIP_FAMILY=%s\n' "$CUSTOM_IP" "$IP_FAMILY" > /etc/sing-box/.config_cache.tmp || true
 echo "REALITY_SNI=$REALITY_SNI" >> /etc/sing-box/.config_cache.tmp || true
 # 保留其他可能已有的缓存条目（若存在老的 .config_cache），把新临时与旧文件合并（保新值覆盖旧值）
 if [ -f /etc/sing-box/.config_cache ]; then
@@ -740,7 +756,7 @@ ANYTLS_PSK=$ANYTLS_PSK
 CACHEEOF
 
     # 全局写入 CUSTOM_IP（哪怕为空也写）
-    echo "CUSTOM_IP=$CUSTOM_IP" >> /etc/sing-box/.config_cache
+    printf 'CUSTOM_IP=%q\nIP_FAMILY=%s\n' "$CUSTOM_IP" "$IP_FAMILY" >> /etc/sing-box/.config_cache
 
     info "配置缓存已保存到 /etc/sing-box/.config_cache"
 }
@@ -849,20 +865,31 @@ setup_service
 # -----------------------
 # 获取公网 IP
 get_public_ip() {
-    local ip=""
-    for url in \
-        "https://api.ipify.org" \
-        "https://ipinfo.io/ip" \
-        "https://ifconfig.me" \
-        "https://icanhazip.com" \
-        "https://ipecho.net/plain"; do
-        ip=$(curl -s --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)
-        if [ -n "$ip" ] && [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "$ip"
+    local ip url family="${IP_FAMILY:-auto}"
+    local -a args=()
+    case "$family" in
+        4) args=(-4) ;;
+        6) args=(-6) ;;
+    esac
+    for url in https://api64.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
+        ip=$(curl "${args[@]}" -fsS --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)
+        if [[ "$family" != 6 && "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] ||
+           [[ "$family" != 4 && "$ip" == *:* && "$ip" =~ ^[a-fA-F0-9:.]+$ ]]; then
+            printf '%s\n' "$ip"
             return 0
         fi
     done
     return 1
+}
+
+uri_host() {
+    local host=${1#\[}
+    host=${host%\]}
+    if [[ "$host" == *:* ]]; then
+        printf '[%s]\n' "$host"
+    else
+        printf '%s\n' "$host"
+    fi
 }
 
 # 如果用户提供了 CUSTOM_IP，则优先使用；否则自动检测出口 IP
@@ -881,7 +908,8 @@ fi
 # -----------------------
 # 生成链接(仅生成已选择的协议)
 generate_uris() {
-    local host="$PUB_IP"
+    local host
+    host=$(uri_host "$PUB_IP")
     
     if $ENABLE_SS; then
         local ss_userinfo="${SS_METHOD}:${PSK_SS}"
@@ -923,6 +951,78 @@ generate_uris() {
     fi
 }
 
+# 生成 Mihomo 客户端配置，不复制服务端私钥。
+generate_mihomo_config() (
+    umask 077
+    local server="${2:-}" public_key="" dest="${1:-/etc/sing-box/mihomo.yaml}" temp
+    local cache="${CACHE_FILE:-/etc/sing-box/.config_cache}"
+    if [[ -z "$server" ]]; then
+        if [[ -f "$cache" ]]; then
+            . "$cache" || return 1
+        fi
+        server=${CUSTOM_IP:-}
+    fi
+    if [[ -z "$server" ]]; then
+        server=$(get_public_ip) || return 1
+    fi
+    server=${server#\[}
+    server=${server%\]}
+    if [[ -z "$server" || "$server" == YOUR_SERVER_IP ]]; then
+        err "无法确定客户端连接地址"
+        return 1
+    fi
+    if [[ -f /etc/sing-box/.reality_pub ]]; then
+        public_key=$(cat /etc/sing-box/.reality_pub) || return 1
+    fi
+    temp=$(mktemp "${dest}.XXXXXX") || return 1
+    trap '[[ ! -f "$temp" ]] || unlink "$temp"' EXIT
+    jq -er --arg server "$server" --arg pub "$public_key" '
+        def reality:
+            if $pub == "" then error("missing Reality public key")
+            else {
+                servername: .tls.server_name,
+                "client-fingerprint": "chrome",
+                "reality-opts": {
+                    "public-key": $pub,
+                    "short-id": .tls.reality.short_id[0]
+                }
+            } end;
+        [
+            .inbounds[] |
+            (.type) as $type |
+            {name: (.tag // $type), server: $server, port: .listen_port, type: $type} +
+            (if $type == "shadowsocks" then
+                {type:"ss", cipher:.method, password:.password, udp:true}
+             elif $type == "hysteria2" then
+                {password:.users[0].password, sni:(.tls.server_name // "www.bing.com"),
+                 alpn:(.tls.alpn // ["h3"]), "skip-cert-verify":true}
+             elif $type == "tuic" then
+                {uuid:.users[0].uuid, password:.users[0].password,
+                 sni:(.tls.server_name // "www.bing.com"), alpn:(.tls.alpn // ["h3"]),
+                 "congestion-controller":(.congestion_control // "bbr"), "skip-cert-verify":true}
+             elif $type == "vless" and .tls.reality.enabled then
+                {uuid:.users[0].uuid, flow:.users[0].flow, network:"tcp", tls:true, udp:true} + reality
+             elif $type == "anytls" and .tls.reality.enabled then
+                {password:.users[0].password, udp:true} +
+                (reality | .sni = .servername | del(.servername))
+             else empty end)
+        ] as $nodes |
+        if ($nodes | length) == 0 then error("no supported proxies") else
+            "mixed-port: 7890",
+            "allow-lan: false",
+            "mode: rule",
+            "proxies:",
+            ($nodes[] | "  - " + tojson),
+            "proxy-groups:",
+            ("  - " + ({name:"PROXY", type:"select", proxies:[$nodes[].name]} | tojson)),
+            "rules:",
+            "  - MATCH,PROXY"
+        end
+    ' "$CONFIG_PATH" > "$temp" || return 1
+    mv -f -- "$temp" "$dest" || return 1
+    info "Mihomo 客户端配置已保存到: $dest"
+)
+
 # -----------------------
 # 最终输出
 echo ""
@@ -948,6 +1048,7 @@ info "📜 客户端链接:"
 generate_uris | while IFS= read -r line; do
     echo "   $line"
 done
+generate_mihomo_config "" "$PUB_IP" || warn "生成 Mihomo 配置失败"
 echo ""
 info "🔧 管理命令:"
 if [ "$OS" = "alpine" ]; then
@@ -973,7 +1074,7 @@ info "正在创建 sb 管理面板: $SB_PATH"
 
 {
     printf '%s\n' '#!/usr/bin/env bash'
-    declare -f find_busybox_httpd ensure_busybox_httpd
+    declare -f find_busybox_httpd ensure_busybox_httpd get_public_ip uri_host generate_mihomo_config
     cat <<'SB_SCRIPT'
 set -euo pipefail
 
@@ -1101,16 +1202,6 @@ if [ "${ENABLE_ANYTLS:-false}" = "true" ]; then
 fi
 }
 
-# 获取公网IP（原始方法）
-get_public_ip() {
-    local ip=""
-    for url in "https://api64.ipify.org" "https://api.ipify.org" "https://ipinfo.io/ip" "https://ifconfig.me"; do
-        ip=$(curl -fsS --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)
-        [ -n "$ip" ] && echo "$ip" && return 0
-    done
-    echo "YOUR_SERVER_IP"
-}
-
 # 生成并保存URI
 generate_uris() {
     read_config || return 1
@@ -1119,8 +1210,9 @@ generate_uris() {
     if [ -n "${CUSTOM_IP:-}" ]; then
         PUBLIC_IP="$CUSTOM_IP"
     else
-        PUBLIC_IP=$(get_public_ip)
+        PUBLIC_IP=$(get_public_ip || echo "YOUR_SERVER_IP")
     fi
+    PUBLIC_IP=$(uri_host "$PUBLIC_IP")
 
     node_suffix=$(cat /root/node_names.txt 2>/dev/null || echo "")
     
@@ -1170,74 +1262,15 @@ generate_uris() {
     [ "$#" -ne 0 ] || info "URI 已保存到: $URI_FILE"
 }
 
-# 生成 Mihomo 客户端配置，不复制服务端私钥。
-generate_mihomo_config() (
-    umask 077
-    local server public_key="" dest="${1:-/etc/sing-box/mihomo.yaml}" temp
-    if [[ -f "$CACHE_FILE" ]]; then
-        . "$CACHE_FILE" || return 1
+# 配置变更后一起刷新本地客户端文件和已启用的分享。
+refresh_client_files() {
+    if generate_uris; then
+        generate_mihomo_config "" "$PUBLIC_IP" || warn "刷新 Mihomo 配置失败"
+    else
+        warn "刷新节点链接失败"
     fi
-    server=${CUSTOM_IP:-}
-    if [[ -z "$server" ]]; then
-        server=$(get_public_ip) || return 1
-    fi
-    server=${server#\[}
-    server=${server%\]}
-    if [[ -z "$server" || "$server" == YOUR_SERVER_IP ]]; then
-        err "无法确定客户端连接地址"
-        return 1
-    fi
-    if [[ -f /etc/sing-box/.reality_pub ]]; then
-        public_key=$(cat /etc/sing-box/.reality_pub) || return 1
-    fi
-    temp=$(mktemp "${dest}.XXXXXX") || return 1
-    trap '[[ ! -f "$temp" ]] || unlink "$temp"' EXIT
-    jq -er --arg server "$server" --arg pub "$public_key" '
-        def reality:
-            if $pub == "" then error("missing Reality public key")
-            else {
-                servername: .tls.server_name,
-                "client-fingerprint": "chrome",
-                "reality-opts": {
-                    "public-key": $pub,
-                    "short-id": .tls.reality.short_id[0]
-                }
-            } end;
-        [
-            .inbounds[] |
-            (.type) as $type |
-            {name: (.tag // $type), server: $server, port: .listen_port, type: $type} +
-            (if $type == "shadowsocks" then
-                {type:"ss", cipher:.method, password:.password, udp:true}
-             elif $type == "hysteria2" then
-                {password:.users[0].password, sni:(.tls.server_name // "www.bing.com"),
-                 alpn:(.tls.alpn // ["h3"]), "skip-cert-verify":true}
-             elif $type == "tuic" then
-                {uuid:.users[0].uuid, password:.users[0].password,
-                 sni:(.tls.server_name // "www.bing.com"), alpn:(.tls.alpn // ["h3"]),
-                 "congestion-controller":(.congestion_control // "bbr"), "skip-cert-verify":true}
-             elif $type == "vless" and .tls.reality.enabled then
-                {uuid:.users[0].uuid, flow:.users[0].flow, network:"tcp", tls:true, udp:true} + reality
-             elif $type == "anytls" and .tls.reality.enabled then
-                {password:.users[0].password, udp:true} +
-                (reality | .sni = .servername | del(.servername))
-             else empty end)
-        ] as $nodes |
-        if ($nodes | length) == 0 then error("no supported proxies") else
-            "mixed-port: 7890",
-            "allow-lan: false",
-            "mode: rule",
-            "proxies:",
-            ($nodes[] | "  - " + tojson),
-            "proxy-groups:",
-            ("  - " + ({name:"PROXY", type:"select", proxies:[$nodes[].name]} | tojson)),
-            "rules:",
-            "  - MATCH,PROXY"
-        end
-    ' "$CONFIG_PATH" > "$temp" || return 1
-    mv -f -- "$temp" "$dest" || return 1
-    info "Mihomo 客户端配置已保存到: $dest"
-)
+    refresh_http_share || warn "刷新 HTTP 分享失败，原分享地址不变"
+}
 
 # 查看URI
 action_view_uri() {
@@ -1340,7 +1373,9 @@ get_share_endpoint() (
     elif [[ "$host" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ && "$host" != "0.0.0.0" ]]; then
         printf '4 %s\n' "$host"
     elif [[ "$host" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ && "$host" == *.* ]]; then
-        if getent ahostsv4 "$host" >/dev/null 2>&1; then
+        if [[ "${IP_FAMILY:-auto}" == 4 || "${IP_FAMILY:-auto}" == 6 ]]; then
+            printf '%s %s\n' "$IP_FAMILY" "$host"
+        elif getent ahostsv4 "$host" >/dev/null 2>&1; then
             printf '4 %s\n' "$host"
         else
             ip=$(getent hosts "$host" | awk 'NR == 1 {print $1}') || return 1
@@ -1353,6 +1388,38 @@ get_share_endpoint() (
     else
         return 1
     fi
+)
+
+# 先在私有目录中准备三份文件，再发布到原令牌路径。
+write_share_files() {
+    local dest=$1
+    generate_uris "$dest/.uris" || return 1
+    grep -E '^(ss|hy2|tuic|vless|anytls)://' "$dest/.uris" > "$dest/tylj" || return 1
+    unlink "$dest/.uris" || return 1
+    cp -- "$CONFIG_PATH" "$dest/singbox" || return 1
+    generate_mihomo_config "$dest/mihomo" "$PUBLIC_IP" || return 1
+    chmod 400 "$dest/"{tylj,singbox,mihomo} || return 1
+    chown nobody -- "$dest/"{tylj,singbox,mihomo}
+}
+
+refresh_http_share() (
+    [[ -f "$(share_unit_path)" ]] || return 0
+    umask 077
+    shopt -s nullglob dotglob
+    local dest stage file
+    local -a dirs=()
+    for dest in "$SHARE_ROOT"/*; do
+        [[ -d "$dest" && ! -L "$dest" && -f "$dest/tylj" && -f "$dest/singbox" ]] && dirs+=("$dest")
+    done
+    [[ "${#dirs[@]}" -eq 1 ]] || return 1
+    dest=${dirs[0]}
+    stage=$(mktemp -d "$SHARE_ROOT/.refresh.XXXXXX") || return 1
+    trap 'find "$stage" -depth -delete' EXIT
+    write_share_files "$stage" || return 1
+    for file in tylj singbox mihomo; do
+        mv -fT -- "$stage/$file" "$dest/$file" || return 1
+    done
+    info "HTTP 分享文件已刷新，访问地址不变。"
 )
 
 # HTTP 分享：仅发布明确指定的文件。
@@ -1396,15 +1463,10 @@ action_share_uris() {
         umask 077
         mkdir -- "$SHARE_ROOT/$token" ||
             { err "无法创建令牌路径（检查文件系统的路径长度限制）"; exit 1; }
-        generate_uris "$SHARE_ROOT/.uris" || exit 1
-        grep -E '^(ss|hy2|tuic|vless|anytls)://' "$SHARE_ROOT/.uris" > "$SHARE_ROOT/$token/tylj" ||
-            { err "没有可分享的节点链接"; exit 1; }
-        unlink "$SHARE_ROOT/.uris" || exit 1
-        cp -- "$CONFIG_PATH" "$SHARE_ROOT/$token/singbox" || exit 1
-        generate_mihomo_config "$SHARE_ROOT/$token/mihomo" || exit 1
-        chmod 400 "$SHARE_ROOT/$token/"{tylj,singbox,mihomo} || exit 1
+        write_share_files "$SHARE_ROOT/$token" ||
+            { err "无法生成分享文件"; exit 1; }
         chmod 500 "$SHARE_ROOT" "$SHARE_ROOT/$token" || exit 1
-        chown -R nobody -- "$SHARE_ROOT" || exit 1
+        chown nobody -- "$SHARE_ROOT" "$SHARE_ROOT/$token" || exit 1
         install_http_share_service "$busybox_bin" "$listen"
     ); then
         disable_http_share || warn "自动清理失败，请手动检查分享服务。"
@@ -1420,26 +1482,6 @@ action_share_uris() {
 # 查看配置文件路径
 action_view_config() {
     echo "$CONFIG_PATH"
-}
-
-# 编辑配置
-action_edit_config() {
-    if [ ! -f "$CONFIG_PATH" ]; then
-        err "配置文件不存在: $CONFIG_PATH"
-        return 1
-    fi
-    
-    ${EDITOR:-nano} "$CONFIG_PATH" 2>/dev/null || ${EDITOR:-vi} "$CONFIG_PATH"
-    
-    if command -v sing-box >/dev/null 2>&1; then
-        if sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1; then
-            info "配置校验通过,已重启服务"
-            service_restart || warn "重启失败"
-            generate_uris || true
-        else
-            warn "配置校验失败,服务未重启"
-        fi
-    fi
 }
 
 # 重置SS端口
@@ -1466,7 +1508,7 @@ action_reset_ss() {
     info "已启动服务并更新 SS 端口: $new_port"
     service_start || warn "启动服务失败"
     sleep 1
-    generate_uris || warn "生成 URI 失败"
+    refresh_client_files
 }
 
 # 重置HY2端口
@@ -1493,7 +1535,7 @@ action_reset_hy2() {
     info "已启动服务并更新 HY2 端口: $new_port"
     service_start || warn "启动服务失败"
     sleep 1
-    generate_uris || warn "生成 URI 失败"
+    refresh_client_files
 }
 
 # 重置TUIC端口
@@ -1520,7 +1562,7 @@ action_reset_tuic() {
     info "已启动服务并更新 TUIC 端口: $new_port"
     service_start || warn "启动服务失败"
     sleep 1
-    generate_uris || warn "生成 URI 失败"
+    refresh_client_files
 }
 
 # 重置Vless Reality端口
@@ -1547,7 +1589,7 @@ action_reset_reality() {
     info "已启动服务并更新 Vless Reality 端口: $new_port"
     service_start || warn "启动服务失败"
     sleep 1
-    generate_uris || warn "生成 URI 失败"
+    refresh_client_files
 }
 
 # 重置AnyTLS Reality端口
@@ -1574,7 +1616,7 @@ action_reset_anytls() {
     info "已启动服务并更新 AnyTLS Reality 端口: $new_port"
     service_start || warn "启动服务失败"
     sleep 1
-    generate_uris || warn "生成 URI 失败"
+    refresh_client_files
 }
 
 # 更新sing-box
@@ -1686,7 +1728,7 @@ action_generate_relay() {
     if [ -n "${CUSTOM_IP:-}" ]; then
         INBOUND_IP="${CUSTOM_IP}"
     else
-        INBOUND_IP="$(get_public_ip)"
+        INBOUND_IP="$(get_public_ip || echo "YOUR_SERVER_IP")"
     fi
 
     PUBLIC_IP="$INBOUND_IP"
@@ -1862,13 +1904,11 @@ show_menu() {
 ==========================
 1) 查看协议链接
 2) 查看配置文件路径
-3) 编辑配置文件
-c) 生成 Mihomo 客户端配置
 MENU
 
     # 构建协议重置选项映射
     declare -g -A MENU_MAP
-    local option=4
+    local option=3
     
     if [ "${ENABLE_SS:-false}" = "true" ]; then
         echo "$option) 重置 SS 端口"
@@ -1942,11 +1982,6 @@ MENU
 MENU2
 }
 
-if [[ "${1:-}" == "--generate-mihomo" || "${1:-}" == "--generate-clash" ]]; then
-    generate_mihomo_config
-    exit $?
-fi
-
 # 主循环
 while true; do
     show_menu
@@ -1961,8 +1996,6 @@ while true; do
     case "$opt" in
         1) action_view_uri ;;
         2) action_view_config ;;
-        3) action_edit_config ;;
-        c) generate_mihomo_config || warn "生成 Mihomo 配置失败" ;;
         *)
             # 处理动态选项
             action="${MENU_MAP[$opt]:-}"
@@ -1994,4 +2027,3 @@ SB_SCRIPT
 chmod +x "$SB_PATH"
 ln -sf /usr/local/bin/sb /usr/bin/sb
 info "✅ 管理面板已创建,可输入 sb 打开管理面板"
-"$SB_PATH" --generate-mihomo || warn "未能生成 Mihomo 配置，可稍后通过 sb 重试"
