@@ -47,6 +47,40 @@ check_root
 
 # -----------------------
 # 安装依赖
+find_busybox_httpd() {
+    local name bin
+    for name in busybox busybox-extras; do
+        bin=$(command -v "$name") || continue
+        [[ "$bin" =~ ^/[a-zA-Z0-9_./-]+$ && -x "$bin" ]] || continue
+        if "$bin" --list | grep -Fx httpd >/dev/null; then
+            printf '%s\n' "$bin"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ensure_busybox_httpd() {
+    find_busybox_httpd >/dev/null && return 0
+    info "安装 BusyBox HTTP 分享依赖..."
+    case "$OS" in
+        alpine)
+            apk add --no-cache busybox-extras || return 1
+            ;;
+        debian)
+            DEBIAN_FRONTEND=noninteractive apt-get install -y busybox || true
+            if ! find_busybox_httpd >/dev/null; then
+                DEBIAN_FRONTEND=noninteractive apt-get install -y busybox-static || return 1
+            fi
+            ;;
+        redhat)
+            yum install -y busybox || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    find_busybox_httpd >/dev/null
+}
+
 install_deps() {
     info "安装系统依赖..."
     
@@ -77,6 +111,7 @@ install_deps() {
             ;;
     esac
     
+    ensure_busybox_httpd || warn "未能安装带 httpd 的 BusyBox；sing-box 可以继续安装，但 HTTP 分享暂不可用。"
     info "依赖安装完成"
 }
 
@@ -936,8 +971,10 @@ echo "=========================================="
 SB_PATH="/usr/local/bin/sb"
 info "正在创建 sb 管理面板: $SB_PATH"
 
-cat > "$SB_PATH" <<'SB_SCRIPT'
-#!/usr/bin/env bash
+{
+    printf '%s\n' '#!/usr/bin/env bash'
+    declare -f find_busybox_httpd ensure_busybox_httpd
+    cat <<'SB_SCRIPT'
 set -euo pipefail
 
 info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
@@ -1295,10 +1332,8 @@ action_share_uris() {
         warn "已有分享服务或文件。请先关闭 HTTP 分享，再重新开启。"
         return 1
     fi
-    busybox_bin=$(command -v busybox) &&
-        [[ "$busybox_bin" =~ ^/[a-zA-Z0-9_./-]+$ ]] &&
-        "$busybox_bin" --list | grep -Fxq httpd ||
-        { err "请安装包含 httpd 的 BusyBox"; return 1; }
+    ensure_busybox_httpd && busybox_bin=$(find_busybox_httpd) ||
+        { err "无法安装包含 httpd 的 BusyBox，请检查软件源和安装日志"; return 1; }
     id nobody >/dev/null 2>&1 || { err "缺少 nobody 用户，无法降权"; return 1; }
     warn "HTTP 不加密。节点链接和服务端配置包含凭据，配置还可能含 Reality 私钥。仅在可信网络使用。"
     read -r -p "确认分享节点链接、服务端配置和 Mihomo 配置并设置开机自启？[y/N]: " confirm || return 1
@@ -1935,6 +1970,7 @@ while true; do
     echo ""
 done
 SB_SCRIPT
+} > "$SB_PATH"
 
 chmod +x "$SB_PATH"
 ln -sf /usr/local/bin/sb /usr/bin/sb
