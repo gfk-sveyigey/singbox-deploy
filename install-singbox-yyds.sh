@@ -1343,6 +1343,43 @@ close_share_firewall() {
     fi
 }
 
+# 只停止占用所选端口的 BusyBox httpd，不依赖其网站目录。
+stop_old_httpd_on_port() {
+    local port=$1 listeners pids pid exe attempt
+    local -a args
+    if ! command -v ss >/dev/null; then
+        warn "缺少 ss（通常由 iproute2 提供），无法检测旧服务；将尝试启动并验证。"
+        return 0
+    fi
+    listeners=$(ss -H -ltnp "sport = :$port") || return 1
+    [[ -n "$listeners" ]] || return 0
+    pids=$(printf '%s\n' "$listeners" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u) || return 1
+    if [[ ! "$pids" =~ ^[0-9]+$ ]]; then
+        err "TCP $port 的监听进程身份不明确，未停止任何服务。"
+        return 1
+    fi
+    pid=$pids
+    exe=$(readlink "/proc/$pid/exe") || return 1
+    mapfile -d '' -t args < "/proc/$pid/cmdline" || return 1
+    if ! [[ "${exe##*/}" =~ ^busybox(-extras)?$ ]] ||
+        ! [[ "${args[0]##*/}" == httpd || "${args[1]:-}" == httpd ]]; then
+        err "TCP $port 不是由 BusyBox httpd 独占，未停止原服务。"
+        return 1
+    fi
+    [[ "$(ss -H -ltnp "sport = :$port")" == "$listeners" ]] || return 1
+    kill -TERM "$pid" || return 1
+    for attempt in 1 2 3 4 5; do
+        sleep 1
+        listeners=$(ss -H -ltnp "sport = :$port") || return 1
+        if [[ -z "$listeners" ]]; then
+            warn "已停止旧 BusyBox httpd（PID $pid）；旧服务若另有自启，请手动停用。"
+            return 0
+        fi
+    done
+    err "TCP $port 仍被占用，请检查旧服务是否被自动拉起。"
+    return 1
+}
+
 disable_http_share() {
     local unit
     unit=$(share_unit_path)
@@ -1475,6 +1512,22 @@ refresh_http_share() (
     info "HTTP 分享文件已刷新，访问地址不变。"
 )
 
+# 服务管理器可能先报启动成功，随后 httpd 才因端口冲突退出。
+verify_http_share() {
+    local family=$1 port=$2 token=$3 host=127.0.0.1 attempt
+    [[ "$family" != 6 ]] || host='[::1]'
+    for attempt in 1 2 3 4 5; do
+        if (set -o pipefail; curl --noproxy '*' --globoff -fsS --max-time 2 \
+            "http://$host:$port/$token/tylj" 2>/dev/null |
+            cmp -s - "$SHARE_ROOT/$token/tylj"); then
+            return 0
+        fi
+        sleep 1
+    done
+    err "TCP $port 未能提供本次分享文件，请检查端口是否已被其他服务占用。"
+    return 1
+}
+
 # HTTP 分享：仅发布明确指定的文件。
 action_share_uris() {
     local endpoint family port token listen url_host busybox_bin unit
@@ -1520,7 +1573,9 @@ action_share_uris() {
             { err "无法生成分享文件"; exit 1; }
         chmod 500 "$SHARE_ROOT" "$SHARE_ROOT/$token" || exit 1
         chown nobody -- "$SHARE_ROOT" "$SHARE_ROOT/$token" || exit 1
-        install_http_share_service "$busybox_bin" "$listen" &&
+        stop_old_httpd_on_port "$port" &&
+            install_http_share_service "$busybox_bin" "$listen" &&
+            verify_http_share "$family" "$port" "$token" &&
             open_share_firewall "$port" "$family"
     ); then
         disable_http_share || warn "自动清理失败，请手动检查分享服务。"
