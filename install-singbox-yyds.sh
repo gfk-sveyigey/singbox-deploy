@@ -253,24 +253,25 @@ select_ss_method
 # -----------------------
 # 在获取公网 IP 之前，询问连接ip和sni配置
 echo ""
-while true; do
-    read -r -p "节点连接地址族：1) 自动（默认）  2) IPv4  3) IPv6: " choice || exit 1
-    case "$choice" in
-        ""|1) IP_FAMILY=auto; break ;;
-        2) IP_FAMILY=4; break ;;
-        3) IP_FAMILY=6; break ;;
-        *) warn "请输入 1、2 或 3" ;;
-    esac
-done
 echo "请输入节点连接 IP 或 DDNS域名(留空默认出口IP):"
 read -r CUSTOM_IP
 CUSTOM_IP="$(echo "$CUSTOM_IP" | tr -d '[:space:]')"
 CUSTOM_IP=${CUSTOM_IP#\[}
 CUSTOM_IP=${CUSTOM_IP%\]}
-if [[ ( "$IP_FAMILY" == 4 && "$CUSTOM_IP" == *:* ) ||
-      ( "$IP_FAMILY" == 6 && "$CUSTOM_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ) ]]; then
-    err "连接 IP 与所选地址族不一致"
-    exit 1
+if [[ "$CUSTOM_IP" == *:* ]]; then
+    IP_FAMILY=6
+elif [[ "$CUSTOM_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    IP_FAMILY=4
+else
+    while true; do
+        read -r -p "节点连接地址族：1) 自动（默认）  2) IPv4  3) IPv6: " choice || exit 1
+        case "$choice" in
+            ""|1) IP_FAMILY=auto; break ;;
+            2) IP_FAMILY=4; break ;;
+            3) IP_FAMILY=6; break ;;
+            *) warn "请输入 1、2 或 3" ;;
+        esac
+    done
 fi
 
 # 如果用户选择了 Reality 协议，询问 server_name(SNI)
@@ -1291,6 +1292,57 @@ share_unit_path() {
     fi
 }
 
+# 只管理分享端口；不启用原本关闭的防火墙。
+open_share_firewall() {
+    local port=$1 family=$2 status zone rule source=0.0.0.0/0
+    if command -v ufw >/dev/null && status=$(LC_ALL=C ufw status) &&
+        [[ "$status" == "Status: active"* ]]; then
+        if [[ "$family" == 6 ]] && ! grep -Eq '^IPV6=yes([[:space:]]|$)' /etc/default/ufw; then
+            warn "UFW 未启用 IPv6 管理，请检查 IPv6 防火墙。"
+            return 1
+        fi
+        [[ "$family" != 6 ]] || source=::/0
+        ufw allow from "$source" to any port "$port" proto tcp comment "$SHARE_SERVICE" || return 1
+    elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+        zone=$(firewall-cmd --get-default-zone) || return 1
+        rule="rule family=ipv$family priority=-23 port port=$port protocol=tcp accept"
+        if firewall-cmd --zone="$zone" --permanent --query-rich-rule="$rule" >/dev/null 2>&1 ||
+            firewall-cmd --zone="$zone" --query-rich-rule="$rule" >/dev/null 2>&1; then
+            warn "已存在同名 firewalld 规则，保留原规则；请确认运行时和永久规则均已放行。"
+            return 0
+        fi
+        (umask 077; printf '%s\n' "$zone" "$rule" > "$SHARE_ROOT/.firewalld") || return 1
+        firewall-cmd --zone="$zone" --permanent --add-rich-rule="$rule" &&
+            firewall-cmd --zone="$zone" --add-rich-rule="$rule" || return 1
+        info "已放行 firewalld 默认区域 $zone 的 TCP $port。"
+    else
+        warn "未检测到启用的 UFW 或 firewalld；如使用其他防火墙，请确认 TCP $port 已放行。"
+    fi
+    warn "云安全组或上游防火墙需单独放行 TCP $port，建议限制为可信来源。"
+}
+
+close_share_firewall() {
+    local zone rule number rules scope
+    if [[ -f "$SHARE_ROOT/.firewalld" ]]; then
+        {
+            read -r zone && read -r rule
+        } < "$SHARE_ROOT/.firewalld" || return 1
+        for scope in permanent runtime; do
+            local -a flags=(--zone="$zone")
+            [[ "$scope" != permanent ]] || flags+=(--permanent)
+            if firewall-cmd "${flags[@]}" --query-rich-rule="$rule" >/dev/null 2>&1; then
+                firewall-cmd "${flags[@]}" --remove-rich-rule="$rule" || return 1
+            fi
+        done
+    fi
+    if command -v ufw >/dev/null && [[ -d "$SHARE_ROOT" ]] &&
+        rules=$(LC_ALL=C ufw status numbered); then
+        while read -r number; do
+            [[ -z "$number" ]] || ufw --force delete "$number" || return 1
+        done < <(printf '%s\n' "$rules" | sed -nE 's/^\[[[:space:]]*([0-9]+)\].*#[[:space:]]*sing-box-http-share[[:space:]]*$/\1/p' | sort -rn)
+    fi
+}
+
 disable_http_share() {
     local unit
     unit=$(share_unit_path)
@@ -1310,6 +1362,7 @@ disable_http_share() {
             systemctl daemon-reload || return 1
         fi
     fi
+    close_share_firewall || return 1
     if [[ -d "$SHARE_ROOT" ]]; then
         find "$SHARE_ROOT" -depth -delete || return 1
     fi
@@ -1467,7 +1520,8 @@ action_share_uris() {
             { err "无法生成分享文件"; exit 1; }
         chmod 500 "$SHARE_ROOT" "$SHARE_ROOT/$token" || exit 1
         chown nobody -- "$SHARE_ROOT" "$SHARE_ROOT/$token" || exit 1
-        install_http_share_service "$busybox_bin" "$listen"
+        install_http_share_service "$busybox_bin" "$listen" &&
+            open_share_firewall "$port" "$family"
     ); then
         disable_http_share || warn "自动清理失败，请手动检查分享服务。"
         err "HTTP 分享启动失败。"
