@@ -1068,7 +1068,7 @@ fi
 get_public_ip() {
     local ip=""
     for url in "https://api.ipify.org" "https://ipinfo.io/ip" "https://ifconfig.me"; do
-        ip=$(curl -s --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]')
+        ip=$(curl -fsS --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)
         [ -n "$ip" ] && echo "$ip" && return 0
     done
     echo "YOUR_SERVER_IP"
@@ -1087,7 +1087,7 @@ generate_uris() {
 
     node_suffix=$(cat /root/node_names.txt 2>/dev/null || echo "")
     
-    URI_FILE="/etc/sing-box/uris.txt"
+    local URI_FILE="${1:-/etc/sing-box/uris.txt}"
     > "$URI_FILE"
     
     if [ "${ENABLE_SS:-false}" = "true" ]; then
@@ -1130,8 +1130,77 @@ generate_uris() {
         echo "" >> "$URI_FILE"
     fi
 
-    info "URI 已保存到: $URI_FILE"
+    [ "$#" -ne 0 ] || info "URI 已保存到: $URI_FILE"
 }
+
+# 生成 Mihomo 客户端配置，不复制服务端私钥。
+generate_mihomo_config() (
+    umask 077
+    local server public_key="" dest="${1:-/etc/sing-box/mihomo.yaml}" temp
+    if [[ -f "$CACHE_FILE" ]]; then
+        . "$CACHE_FILE" || return 1
+    fi
+    server=${CUSTOM_IP:-}
+    if [[ -z "$server" ]]; then
+        server=$(get_public_ip) || return 1
+    fi
+    server=${server#\[}
+    server=${server%\]}
+    if [[ -z "$server" || "$server" == YOUR_SERVER_IP ]]; then
+        err "无法确定客户端连接地址"
+        return 1
+    fi
+    if [[ -f /etc/sing-box/.reality_pub ]]; then
+        public_key=$(cat /etc/sing-box/.reality_pub) || return 1
+    fi
+    temp=$(mktemp "${dest}.XXXXXX") || return 1
+    trap '[[ ! -f "$temp" ]] || unlink "$temp"' EXIT
+    jq -er --arg server "$server" --arg pub "$public_key" '
+        def reality:
+            if $pub == "" then error("missing Reality public key")
+            else {
+                servername: .tls.server_name,
+                "client-fingerprint": "chrome",
+                "reality-opts": {
+                    "public-key": $pub,
+                    "short-id": .tls.reality.short_id[0]
+                }
+            } end;
+        [
+            .inbounds[] |
+            (.type) as $type |
+            {name: (.tag // $type), server: $server, port: .listen_port, type: $type} +
+            (if $type == "shadowsocks" then
+                {type:"ss", cipher:.method, password:.password, udp:true}
+             elif $type == "hysteria2" then
+                {password:.users[0].password, sni:(.tls.server_name // "www.bing.com"),
+                 alpn:(.tls.alpn // ["h3"]), "skip-cert-verify":true}
+             elif $type == "tuic" then
+                {uuid:.users[0].uuid, password:.users[0].password,
+                 sni:(.tls.server_name // "www.bing.com"), alpn:(.tls.alpn // ["h3"]),
+                 "congestion-controller":(.congestion_control // "bbr"), "skip-cert-verify":true}
+             elif $type == "vless" and .tls.reality.enabled then
+                {uuid:.users[0].uuid, flow:.users[0].flow, network:"tcp", tls:true, udp:true} + reality
+             elif $type == "anytls" and .tls.reality.enabled then
+                {password:.users[0].password, udp:true} +
+                (reality | .sni = .servername | del(.servername))
+             else empty end)
+        ] as $nodes |
+        if ($nodes | length) == 0 then error("no supported proxies") else
+            "mixed-port: 7890",
+            "allow-lan: false",
+            "mode: rule",
+            "proxies:",
+            ($nodes[] | "  - " + tojson),
+            "proxy-groups:",
+            ("  - " + ({name:"PROXY", type:"select", proxies:[$nodes[].name]} | tojson)),
+            "rules:",
+            "  - MATCH,PROXY"
+        end
+    ' "$CONFIG_PATH" > "$temp" || return 1
+    mv -f -- "$temp" "$dest" || return 1
+    info "Mihomo 客户端配置已保存到: $dest"
+)
 
 # 查看URI
 action_view_uri() {
@@ -1139,6 +1208,159 @@ action_view_uri() {
     generate_uris || { err "生成 URI 失败"; return 1; }
     echo ""
     cat /etc/sing-box/uris.txt
+}
+
+SHARE_SERVICE="sing-box-http-share"
+SHARE_ROOT="/var/lib/sing-box-http-share"
+
+share_unit_path() {
+    if [[ "$OS" == alpine ]]; then
+        printf '/etc/init.d/%s\n' "$SHARE_SERVICE"
+    else
+        printf '/etc/systemd/system/%s.service\n' "$SHARE_SERVICE"
+    fi
+}
+
+disable_http_share() {
+    local unit
+    unit=$(share_unit_path)
+    if [[ -f "$unit" ]]; then
+        if [[ "$OS" == alpine ]]; then
+            if rc-service "$SHARE_SERVICE" status >/dev/null 2>&1; then
+                rc-service "$SHARE_SERVICE" stop || return 1
+            fi
+            if rc-update show default | grep -qw "$SHARE_SERVICE"; then
+                rc-update del "$SHARE_SERVICE" default || return 1
+            fi
+        else
+            systemctl disable --now "$SHARE_SERVICE.service" || return 1
+        fi
+        unlink "$unit" || return 1
+        if [[ "$OS" != alpine ]]; then
+            systemctl daemon-reload || return 1
+        fi
+    fi
+    if [[ -d "$SHARE_ROOT" ]]; then
+        find "$SHARE_ROOT" -depth -delete || return 1
+    fi
+}
+
+install_http_share_service() {
+    local busybox_bin=$1 listen=$2 unit
+    unit=$(share_unit_path)
+    if [[ "$OS" == alpine ]]; then
+        cat > "$unit" <<OPENRC || return 1
+#!/sbin/openrc-run
+description="Sing-box HTTP share"
+command="$busybox_bin"
+command_args="httpd -f -c /dev/null -p $listen -h $SHARE_ROOT -u nobody"
+command_background=true
+pidfile="/run/$SHARE_SERVICE.pid"
+depend() { need net; }
+OPENRC
+        chmod 755 "$unit" || return 1
+        rc-update add "$SHARE_SERVICE" default && rc-service "$SHARE_SERVICE" start
+    else
+        cat > "$unit" <<SYSTEMD || return 1
+[Unit]
+Description=Sing-box HTTP share
+After=network.target
+
+[Service]
+ExecStart=$busybox_bin httpd -f -c /dev/null -p $listen -h $SHARE_ROOT -u nobody
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+SYSTEMD
+        systemctl daemon-reload && systemctl enable --now "$SHARE_SERVICE.service"
+    fi
+}
+
+action_disable_http_share() {
+    if disable_http_share; then
+        info "HTTP 分享已关闭，并已取消开机自启。"
+    else
+        err "关闭 HTTP 分享失败，请检查服务状态。"
+    fi
+}
+
+# HTTP 分享：仅发布明确指定的文件。
+action_share_uris() {
+    local host port token confirm listen url_host busybox_bin unit
+    (( EUID == 0 )) || { err "请以 root 身份管理 HTTP 分享服务"; return 1; }
+    unit=$(share_unit_path)
+    if [[ -e "$unit" || -e "$SHARE_ROOT" ]]; then
+        warn "已有分享服务或文件。请先关闭 HTTP 分享，再重新开启。"
+        return 1
+    fi
+    busybox_bin=$(command -v busybox) &&
+        [[ "$busybox_bin" =~ ^/[a-zA-Z0-9_./-]+$ ]] &&
+        "$busybox_bin" --list | grep -Fxq httpd ||
+        { err "请安装包含 httpd 的 BusyBox"; return 1; }
+    id nobody >/dev/null 2>&1 || { err "缺少 nobody 用户，无法降权"; return 1; }
+    warn "HTTP 不加密。节点链接和服务端配置包含凭据，配置还可能含 Reality 私钥。仅在可信网络使用。"
+    read -r -p "确认分享节点链接、服务端配置和 Mihomo 配置并设置开机自启？[y/N]: " confirm || return 1
+    [[ "$confirm" =~ ^[Yy]$ ]] || return 0
+    read -r -p "用于访问的本机 IPv4 / IPv6 地址: " host || return 1
+    read -r -p "监听端口 [8443]: " port || return 1
+    read -r -p "访问令牌（字母、数字、-、_、.、~；留空随机生成）: " token || return 1
+    port=${port:-8443}
+    if ! [[ "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+        err "端口必须在 1 到 65535 之间"
+        return 1
+    fi
+    port=$((10#$port))
+    host=${host#\[}
+    host=${host%\]}
+    if [[ "$host" == *:* && "$host" =~ ^[a-fA-F0-9:.]+$ && "$host" != "::" ]]; then
+        url_host="[$host]"
+        listen="[::]:$port"
+    elif [[ "$host" =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ && "$host" != "0.0.0.0" ]]; then
+        local octet
+        local -a octets
+        IFS=. read -r -a octets <<< "$host"
+        for octet in "${octets[@]}"; do
+            (( octet <= 255 )) || { err "IPv4 地址无效"; return 1; }
+        done
+        url_host="$host"
+        listen="0.0.0.0:$port"
+    else
+        err "请输入用于访问的 IP 地址"
+        return 1
+    fi
+    [[ -n "$token" ]] || token=$(openssl rand -hex 24) || return 1
+    if ! [[ "$token" =~ ^[a-zA-Z0-9_~.-]+$ ]] ||
+        [[ "$token" == "." || "$token" == ".." || "$token" == "httpd.conf" || "$token" == "cgi-bin" ]]; then
+        err "令牌包含不允许的路径字符或保留名称"
+        return 1
+    fi
+
+    mkdir -m 700 -- "$SHARE_ROOT" || return 1
+    if ! (
+        umask 077
+        mkdir -- "$SHARE_ROOT/$token" ||
+            { err "无法创建令牌路径（检查文件系统的路径长度限制）"; exit 1; }
+        generate_uris "$SHARE_ROOT/.uris" || exit 1
+        grep -E '^(ss|hy2|tuic|vless|anytls)://' "$SHARE_ROOT/.uris" > "$SHARE_ROOT/$token/tylj" ||
+            { err "没有可分享的节点链接"; exit 1; }
+        unlink "$SHARE_ROOT/.uris" || exit 1
+        cp -- "$CONFIG_PATH" "$SHARE_ROOT/$token/singbox" || exit 1
+        generate_mihomo_config "$SHARE_ROOT/$token/mihomo" || exit 1
+        chmod 400 "$SHARE_ROOT/$token/"{tylj,singbox,mihomo} || exit 1
+        chmod 500 "$SHARE_ROOT" "$SHARE_ROOT/$token" || exit 1
+        chown -R nobody -- "$SHARE_ROOT" || exit 1
+        install_http_share_service "$busybox_bin" "$listen"
+    ); then
+        disable_http_share || warn "自动清理失败，请手动检查分享服务。"
+        err "HTTP 分享启动失败。"
+        return 1
+    fi
+    printf '节点链接：http://%s:%s/%s/tylj\n' "$url_host" "$port" "$token"
+    printf '服务端配置：http://%s:%s/%s/singbox\n' "$url_host" "$port" "$token"
+    printf 'Mihomo 客户端配置：http://%s:%s/%s/mihomo\n' "$url_host" "$port" "$token"
+    info "HTTP 分享已开启，重启后自动运行。"
 }
 
 # 查看配置文件路径
@@ -1323,6 +1545,7 @@ action_uninstall() {
     read -p "确认卸载 sing-box?(y/N): " confirm
     [[ ! "$confirm" =~ ^[Yy]$ ]] && info "已取消" && return 0
     
+    disable_http_share || { err "无法关闭 HTTP 分享，已取消卸载"; return 1; }
     info "正在卸载..."
     service_stop || true
     if [ "$OS" = "alpine" ]; then
@@ -1586,6 +1809,7 @@ show_menu() {
 1) 查看协议链接
 2) 查看配置文件路径
 3) 编辑配置文件
+c) 生成 Mihomo 客户端配置
 MENU
 
     # 构建协议重置选项映射
@@ -1647,6 +1871,14 @@ MENU
     echo "$((option))) 生成线路机脚本(出口为本机ss协议)"
     option=$((option + 1))
     
+    MENU_MAP[$option]="share"
+    echo "$option) 开启 HTTP 分享（开机自启）"
+    option=$((option + 1))
+
+    MENU_MAP[$option]="share_off"
+    echo "$option) 关闭 HTTP 分享（取消开机自启）"
+    option=$((option + 1))
+
     MENU_MAP[$option]="uninstall"
     echo "$((option))) 卸载 sing-box"
     
@@ -1655,6 +1887,11 @@ MENU
 ==========================
 MENU2
 }
+
+if [[ "${1:-}" == "--generate-mihomo" || "${1:-}" == "--generate-clash" ]]; then
+    generate_mihomo_config
+    exit $?
+fi
 
 # 主循环
 while true; do
@@ -1671,6 +1908,7 @@ while true; do
         1) action_view_uri ;;
         2) action_view_config ;;
         3) action_edit_config ;;
+        c) generate_mihomo_config || warn "生成 Mihomo 配置失败" ;;
         *)
             # 处理动态选项
             action="${MENU_MAP[$opt]:-}"
@@ -1686,6 +1924,8 @@ while true; do
                 status) service_status ;;
                 update) action_update ;;
                 relay) action_generate_relay ;;
+                share) action_share_uris || warn "分享未启动" ;;
+                share_off) action_disable_http_share ;;
                 uninstall) action_uninstall; exit 0 ;;
                 *) warn "无效选项: $opt" ;;
             esac
@@ -1699,3 +1939,4 @@ SB_SCRIPT
 chmod +x "$SB_PATH"
 ln -sf /usr/local/bin/sb /usr/bin/sb
 info "✅ 管理面板已创建,可输入 sb 打开管理面板"
+"$SB_PATH" --generate-mihomo || warn "未能生成 Mihomo 配置，可稍后通过 sb 重试"
