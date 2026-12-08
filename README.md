@@ -60,9 +60,3 @@
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/gfk-sveyigey/singbox-deploy/main/install-singbox-yyds.sh)"
 ```
-
-## Mihomo 客户端配置
-
-安装完成后会额外生成 `/etc/sing-box/mihomo.yaml`，面向较新的 **Mihomo（Clash Meta）** 内核。导出会保留已部署的 Shadowsocks、Hysteria2、TUIC、VLESS Reality 和 AnyTLS Reality 节点。AnyTLS Reality 的参数会原样保留给支持它的客户端；不支持的客户端可能忽略参数、连接失败或拒绝导入，请按需移除该节点及代理组中的同名条目。已有部署可用更新版 `sb` 的 `c` 选项或 `sb --generate-mihomo` 生成；节点变更后也可用同样方式刷新。
-
-这个文件含客户端节点凭据，但不包含服务端 Reality 私钥，开启 HTTP 分享后可通过 `/令牌/mihomo` 获取。Hysteria2 和 TUIC 沿用安装脚本的自签名证书方案，客户端配置会跳过证书校验。

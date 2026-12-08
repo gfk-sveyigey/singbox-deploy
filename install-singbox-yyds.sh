@@ -1104,7 +1104,7 @@ fi
 # 获取公网IP（原始方法）
 get_public_ip() {
     local ip=""
-    for url in "https://api.ipify.org" "https://ipinfo.io/ip" "https://ifconfig.me"; do
+    for url in "https://api64.ipify.org" "https://api.ipify.org" "https://ipinfo.io/ip" "https://ifconfig.me"; do
         ip=$(curl -fsS --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)
         [ -n "$ip" ] && echo "$ip" && return 0
     done
@@ -1323,9 +1323,41 @@ action_disable_http_share() {
     fi
 }
 
+# 沿用节点的连接地址；域名保留在链接中，通过 DNS 决定监听地址族。
+get_share_endpoint() (
+    local host ip
+    if [[ -f "$CACHE_FILE" ]]; then
+        . "$CACHE_FILE" || return 1
+    fi
+    host=${CUSTOM_IP:-}
+    if [[ -z "$host" ]]; then
+        host=$(get_public_ip) || return 1
+    fi
+    host=${host#\[}
+    host=${host%\]}
+    if [[ "$host" == *:* && "$host" =~ ^[a-fA-F0-9:.]+$ && "$host" != "::" ]]; then
+        printf '6 [%s]\n' "$host"
+    elif [[ "$host" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ && "$host" != "0.0.0.0" ]]; then
+        printf '4 %s\n' "$host"
+    elif [[ "$host" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ && "$host" == *.* ]]; then
+        if getent ahostsv4 "$host" >/dev/null 2>&1; then
+            printf '4 %s\n' "$host"
+        else
+            ip=$(getent hosts "$host" | awk 'NR == 1 {print $1}') || return 1
+            case "$ip" in
+                *:*) printf '6 %s\n' "$host" ;;
+                *.*) printf '4 %s\n' "$host" ;;
+                *) return 1 ;;
+            esac
+        fi
+    else
+        return 1
+    fi
+)
+
 # HTTP 分享：仅发布明确指定的文件。
 action_share_uris() {
-    local host port token confirm listen url_host busybox_bin unit
+    local endpoint family port token listen url_host busybox_bin unit
     (( EUID == 0 )) || { err "请以 root 身份管理 HTTP 分享服务"; return 1; }
     unit=$(share_unit_path)
     if [[ -e "$unit" || -e "$SHARE_ROOT" ]]; then
@@ -1336,9 +1368,9 @@ action_share_uris() {
         { err "无法安装包含 httpd 的 BusyBox，请检查软件源和安装日志"; return 1; }
     id nobody >/dev/null 2>&1 || { err "缺少 nobody 用户，无法降权"; return 1; }
     warn "HTTP 不加密。节点链接和服务端配置包含凭据，配置还可能含 Reality 私钥。仅在可信网络使用。"
-    read -r -p "确认分享节点链接、服务端配置和 Mihomo 配置并设置开机自启？[y/N]: " confirm || return 1
-    [[ "$confirm" =~ ^[Yy]$ ]] || return 0
-    read -r -p "用于访问的本机 IPv4 / IPv6 地址: " host || return 1
+    endpoint=$(get_share_endpoint) ||
+        { err "无法从节点配置或公网出口确定分享地址"; return 1; }
+    read -r family url_host <<< "$endpoint"
     read -r -p "监听端口 [8443]: " port || return 1
     read -r -p "访问令牌（字母、数字、-、_、.、~；留空随机生成）: " token || return 1
     port=${port:-8443}
@@ -1347,23 +1379,10 @@ action_share_uris() {
         return 1
     fi
     port=$((10#$port))
-    host=${host#\[}
-    host=${host%\]}
-    if [[ "$host" == *:* && "$host" =~ ^[a-fA-F0-9:.]+$ && "$host" != "::" ]]; then
-        url_host="[$host]"
+    if [[ "$family" == 6 ]]; then
         listen="[::]:$port"
-    elif [[ "$host" =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ && "$host" != "0.0.0.0" ]]; then
-        local octet
-        local -a octets
-        IFS=. read -r -a octets <<< "$host"
-        for octet in "${octets[@]}"; do
-            (( octet <= 255 )) || { err "IPv4 地址无效"; return 1; }
-        done
-        url_host="$host"
-        listen="0.0.0.0:$port"
     else
-        err "请输入用于访问的 IP 地址"
-        return 1
+        listen="0.0.0.0:$port"
     fi
     [[ -n "$token" ]] || token=$(openssl rand -hex 24) || return 1
     if ! [[ "$token" =~ ^[a-zA-Z0-9_~.-]+$ ]] ||
