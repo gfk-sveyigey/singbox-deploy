@@ -1024,6 +1024,60 @@ generate_mihomo_config() (
     info "Mihomo 客户端配置已保存到: $dest"
 )
 
+# 生成 sing-box 客户端配置，只提取出站所需的字段。
+generate_singbox_config() (
+    umask 077
+    local dest="${1:-/etc/sing-box/singbox.json}" server="${2:-}" public_key="" temp
+    server=${server#\[}
+    server=${server%\]}
+    if [[ -z "$server" || "$server" == YOUR_SERVER_IP ]]; then
+        err "无法确定客户端连接地址"
+        return 1
+    fi
+    if [[ -f /etc/sing-box/.reality_pub ]]; then
+        public_key=$(cat /etc/sing-box/.reality_pub) || return 1
+    fi
+    temp=$(mktemp "${dest}.XXXXXX") || return 1
+    trap '[[ ! -f "$temp" ]] || unlink "$temp"' EXIT
+    jq -e --arg server "$server" --arg pub "$public_key" '
+        def certificate_tls:
+            {enabled:true, server_name:(.tls.server_name // "www.bing.com"),
+             alpn:(.tls.alpn // ["h3"]), insecure:true};
+        def reality_tls:
+            if $pub == "" then error("missing Reality public key")
+            else {enabled:true, server_name:.tls.server_name,
+                  utls:{enabled:true, fingerprint:"chrome"},
+                  reality:{enabled:true, public_key:$pub, short_id:.tls.reality.short_id[0]}}
+            end;
+        [
+            .inbounds[] |
+            .type as $type |
+            {type:$type, tag:("node-" + (.tag // $type)), server:$server, server_port:.listen_port} +
+            (if $type == "shadowsocks" then
+                {method, password}
+             elif $type == "hysteria2" then
+                {password:.users[0].password, tls:certificate_tls}
+             elif $type == "tuic" then
+                {uuid:.users[0].uuid, password:.users[0].password, tls:certificate_tls,
+                 congestion_control:(.congestion_control // "bbr")}
+             elif $type == "vless" and .tls.reality.enabled then
+                {uuid:.users[0].uuid, flow:(.users[0].flow // ""), tls:reality_tls}
+             elif $type == "anytls" and .tls.reality.enabled then
+                {password:.users[0].password, tls:reality_tls}
+             else empty end)
+        ] as $nodes |
+        if ($nodes | length) == 0 then error("no supported proxies")
+        else {
+            dns:{servers:[{type:"local", tag:"local-dns"}]},
+            inbounds:[{type:"mixed", tag:"mixed-in", listen:"127.0.0.1", listen_port:7890}],
+            outbounds:([{type:"selector", tag:"proxy", outbounds:[$nodes[].tag]}] + $nodes),
+            route:{final:"proxy", default_domain_resolver:"local-dns"}
+        } end
+    ' "$CONFIG_PATH" > "$temp" || return 1
+    mv -f -- "$temp" "$dest" || return 1
+    info "sing-box 客户端配置已保存到: $dest"
+)
+
 # -----------------------
 # 最终输出
 echo ""
@@ -1050,6 +1104,7 @@ generate_uris | while IFS= read -r line; do
     echo "   $line"
 done
 generate_mihomo_config "" "$PUB_IP" || warn "生成 Mihomo 配置失败"
+generate_singbox_config "" "$PUB_IP" || warn "生成 sing-box 客户端配置失败"
 echo ""
 info "🔧 管理命令:"
 if [ "$OS" = "alpine" ]; then
@@ -1075,7 +1130,7 @@ info "正在创建 sb 管理面板: $SB_PATH"
 
 {
     printf '%s\n' '#!/usr/bin/env bash'
-    declare -f find_busybox_httpd ensure_busybox_httpd get_public_ip uri_host generate_mihomo_config
+    declare -f find_busybox_httpd ensure_busybox_httpd get_public_ip uri_host generate_mihomo_config generate_singbox_config
     cat <<'SB_SCRIPT'
 set -euo pipefail
 
@@ -1267,6 +1322,7 @@ generate_uris() {
 refresh_client_files() {
     if generate_uris; then
         generate_mihomo_config "" "$PUBLIC_IP" || warn "刷新 Mihomo 配置失败"
+        generate_singbox_config "" "$PUBLIC_IP" || warn "刷新 sing-box 客户端配置失败"
     else
         warn "刷新节点链接失败"
     fi
@@ -1480,16 +1536,17 @@ get_share_endpoint() (
     fi
 )
 
-# 先在私有目录中准备三份文件，再发布到原令牌路径。
+# 先在私有目录中准备分享文件，再发布到原令牌路径。
 write_share_files() {
     local dest=$1
     generate_uris "$dest/.uris" || return 1
     grep -E '^(ss|hy2|tuic|vless|anytls)://' "$dest/.uris" > "$dest/tylj" || return 1
     unlink "$dest/.uris" || return 1
-    cp -- "$CONFIG_PATH" "$dest/singbox" || return 1
+    generate_singbox_config "$dest/singbox.json" "$PUBLIC_IP" || return 1
+    ln -- "$dest/singbox.json" "$dest/singbox" || return 1
     generate_mihomo_config "$dest/mihomo" "$PUBLIC_IP" || return 1
-    chmod 400 "$dest/"{tylj,singbox,mihomo} || return 1
-    chown nobody -- "$dest/"{tylj,singbox,mihomo}
+    chmod 400 "$dest/"{tylj,singbox,singbox.json,mihomo} || return 1
+    chown nobody -- "$dest/"{tylj,singbox,singbox.json,mihomo}
 }
 
 refresh_http_share() (
@@ -1506,7 +1563,7 @@ refresh_http_share() (
     stage=$(mktemp -d "$SHARE_ROOT/.refresh.XXXXXX") || return 1
     trap 'find "$stage" -depth -delete' EXIT
     write_share_files "$stage" || return 1
-    for file in tylj singbox mihomo; do
+    for file in singbox singbox.json tylj mihomo; do
         mv -fT -- "$stage/$file" "$dest/$file" || return 1
     done
     info "HTTP 分享文件已刷新，访问地址不变。"
@@ -1519,7 +1576,10 @@ verify_http_share() {
     for attempt in 1 2 3 4 5; do
         if (set -o pipefail; curl --noproxy '*' --globoff -fsS --max-time 2 \
             "http://$host:$port/$token/tylj" 2>/dev/null |
-            cmp -s - "$SHARE_ROOT/$token/tylj"); then
+            cmp -s - "$SHARE_ROOT/$token/tylj") &&
+            (set -o pipefail; curl --noproxy '*' --globoff -fsS --max-time 2 \
+                "http://$host:$port/$token/singbox.json" 2>/dev/null |
+                cmp -s - "$SHARE_ROOT/$token/singbox.json"); then
             return 0
         fi
         sleep 1
@@ -1540,7 +1600,7 @@ action_share_uris() {
     ensure_busybox_httpd && busybox_bin=$(find_busybox_httpd) ||
         { err "无法安装包含 httpd 的 BusyBox，请检查软件源和安装日志"; return 1; }
     id nobody >/dev/null 2>&1 || { err "缺少 nobody 用户，无法降权"; return 1; }
-    warn "HTTP 不加密。节点链接和服务端配置包含凭据，配置还可能含 Reality 私钥。仅在可信网络使用。"
+    warn "HTTP 不加密。节点链接和客户端配置包含连接凭据。仅在可信网络使用。"
     endpoint=$(get_share_endpoint) ||
         { err "无法从节点配置或公网出口确定分享地址"; return 1; }
     read -r family url_host <<< "$endpoint"
@@ -1583,7 +1643,7 @@ action_share_uris() {
         return 1
     fi
     printf '节点链接：http://%s:%s/%s/tylj\n' "$url_host" "$port" "$token"
-    printf '服务端配置：http://%s:%s/%s/singbox\n' "$url_host" "$port" "$token"
+    printf 'sing-box 客户端配置：http://%s:%s/%s/singbox.json\n' "$url_host" "$port" "$token"
     printf 'Mihomo 客户端配置：http://%s:%s/%s/mihomo\n' "$url_host" "$port" "$token"
     info "HTTP 分享已开启，重启后自动运行。"
 }
